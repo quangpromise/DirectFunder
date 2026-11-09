@@ -79,10 +79,14 @@ export function buildCpaReviewSheetCells(
     // riêng từng dòng (nếu có 2 ngày) bằng formatDateOfBirth (LUÔN 4 số năm, khác mdy2 2 số
     // năm dùng cho các cột ngày khác).
     if (key === "dob" && typeof value === "string") {
-      const formatted = value
-        .split("\n")
-        .map((seg) => formatDateOfBirth(seg.trim()))
-        .join("\n");
+      // Hồ sơ 2 người: 2 ngày có thể cách nhau bằng "\n", "\r\n", khoảng trắng hoặc dấu phẩy
+      // tuỳ nguồn nhập — tách theo mọi khoảng trắng/dấu phẩy (ngày không chứa khoảng trắng),
+      // đổi từng ngày ISO sang mm/dd/yyyy rồi nối lại bằng "\n" (bug thật 2026-11: chuỗi
+      // "1971-12-19 1961-05-16" không khớp regex 1 ngày nên đẩy nguyên ISO lên Sheet).
+      const tokens = value.split(/[\s,;]+/).filter(Boolean);
+      const formatted = tokens.every((t) => /^\d{4}-\d{2}-\d{2}$/.test(t) || /^\d{1,2}\/\d{1,2}\/\d{4}$/.test(t))
+        ? tokens.map((t) => formatDateOfBirth(t)).join("\n")
+        : value.split("\n").map((seg) => formatDateOfBirth(seg.trim())).join("\n");
       cells.push({ column: letterFor(index), value: formatted });
       continue;
     }
