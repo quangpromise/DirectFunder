@@ -356,39 +356,67 @@ export async function rebuildCpaReviewRowIndex(
     range: `'${sheetConfig.tabName}'!${letterFor(SSN_COLUMN_INDEX)}${SCAN_START_ROW}:${letterFor(SSN_COLUMN_INDEX)}${SCAN_START_ROW + SCAN_ROW_LIMIT - 1}`,
   });
   const rows = res.data.values ?? [];
-  // HÀNG ĐỢI theo SSN (KHÔNG phải 1-1) — nhiều CpaReviewRecord có thể CÙNG 1 SSN (nút "Test
-  // Sheet" gửi nhiều lần, mỗi lần 1 năm khác nhau, KHÔNG gộp — xem pushRecordToSheet). Map
-  // cũ (1 SSN -> 1 record.id) khiến bản ghi thứ 2 trở đi của cùng SSN không bao giờ khớp được
-  // dòng nào -> không phát hiện được lúc bị xoá (bug thật gặp production 2026-08-15, case
-  // "Dinh Hieu Huynh"). Khớp THEO THỨ TỰ xuất hiện: dòng Sheet đầu tiên có SSN X khớp bản ghi
-  // CŨ NHẤT (createdAt) còn SSN X chưa được khớp, dòng thứ 2 khớp bản ghi kế tiếp, v.v. — xác
-  // định (deterministic), đủ dùng vì các bản ghi cùng SSN không phân biệt được gì khác ngoài
-  // thứ tự tạo.
+  // Nhiều CpaReviewRecord có thể CÙNG 1 SSN (khách có nhiều dòng cho các năm khác nhau) nên
+  // không ghép 1-1 theo SSN được — xem assignRecordsToSsnRows.
   const records = await prisma.cpaReviewRecord.findMany({
     where: { month },
     select: { id: true, custom: true },
     orderBy: { createdAt: "asc" },
   });
-  // Khoá khớp qua ssnMatchKey ở CẢ 2 phía — bản cũ so SSN dòng 1 của Sheet với SSN đầy đủ của
-  // app, hồ sơ vợ chồng (2 SSN) không bao giờ khớp nên webhook rowsRemoved XOÁ NHẦM chúng khỏi
-  // DB mỗi khi có ai xoá 1 dòng trên Sheet.
-  const bySsn = new Map<string, string[]>();
-  for (const r of records) {
-    const key = ssnMatchKey((r.custom as Record<string, unknown>).ssn);
-    if (!key) continue;
-    const queue = bySsn.get(key) ?? [];
-    queue.push(r.id);
-    bySsn.set(key, queue);
+  return assignRecordsToSsnRows(
+    records.map((r) => ({ id: r.id, ssn: (r.custom as Record<string, unknown>).ssn })),
+    rows.map((row, i) => ({ row: SCAN_START_ROW + i, ssn: row[0] })),
+    sheetConfig.rowIndex
+  );
+}
+
+/** Ghép hồ sơ với dòng Sheet theo SSN. Nhiều hồ sơ cùng SSN: ưu tiên cặp có số dòng MỚI gần
+ * số dòng CŨ nhất (chèn/xoá dòng chỉ làm xê dịch ít). Ghép theo thứ tự tạo như bản trước có
+ * thể đảo 2 dòng khác năm của cùng 1 khách, lần sửa sau sẽ ghi đè mất dữ liệu năm kia. Hồ sơ
+ * chưa có số dòng cũ nhận các dòng còn lại theo thứ tự createdAt (thứ tự mảng đầu vào).
+ * Khoá khớp qua ssnMatchKey ở CẢ 2 phía (hồ sơ vợ chồng có 2 SSN). */
+export function assignRecordsToSsnRows(
+  records: { id: string; ssn: unknown }[],
+  sheetRows: { row: number; ssn: unknown }[],
+  previousRowIndex: Record<string, number>
+): Record<string, number> {
+  const pairs: { id: string; row: number; distance: number; order: number }[] = [];
+  const rowsBySsn = new Map<string, number[]>();
+  for (const r of sheetRows) {
+    const key = ssnMatchKey(r.ssn);
+    if (key) rowsBySsn.set(key, [...(rowsBySsn.get(key) ?? []), r.row]);
   }
+  records.forEach((record, order) => {
+    const previous = previousRowIndex[record.id];
+    for (const row of rowsBySsn.get(ssnMatchKey(record.ssn)) ?? []) {
+      const distance = previous === undefined ? Number.MAX_SAFE_INTEGER : Math.abs(row - previous);
+      pairs.push({ id: record.id, row, distance, order });
+    }
+  });
+  pairs.sort((a, b) => a.distance - b.distance || a.order - b.order || a.row - b.row);
 
   const nextRowIndex: Record<string, number> = {};
-  rows.forEach((row, i) => {
-    const key = ssnMatchKey(row[0]);
-    if (!key) return;
-    const recordId = bySsn.get(key)?.shift();
-    if (recordId) nextRowIndex[recordId] = SCAN_START_ROW + i;
-  });
+  const takenRows = new Set<number>();
+  for (const p of pairs) {
+    if (p.id in nextRowIndex || takenRows.has(p.row)) continue;
+    nextRowIndex[p.id] = p.row;
+    takenRows.add(p.row);
+  }
   return nextRowIndex;
+}
+
+/** Đọc cột SSN hiện tại trên Sheet, trả về các số dòng đang chứa đúng khách `ssnKey`. */
+export async function findSheetRowsBySsn(sheetConfig: CpaReviewSheetConfig, ssnKey: string): Promise<Set<number>> {
+  const column = letterFor(SSN_COLUMN_INDEX);
+  const res = await getServiceAccountSheetsClient().spreadsheets.values.get({
+    spreadsheetId: sheetConfig.sheetId,
+    range: `'${sheetConfig.tabName}'!${column}${SCAN_START_ROW}:${column}${SCAN_START_ROW + SCAN_ROW_LIMIT - 1}`,
+  });
+  const found = new Set<number>();
+  (res.data.values ?? []).forEach((row, i) => {
+    if (ssnMatchKey(row[0]) === ssnKey) found.add(SCAN_START_ROW + i);
+  });
+  return found;
 }
 
 /** Ghi 1 dòng vào đúng vị trí trong Sheet CPA Review — tự tra rowIndex cache, append dòng

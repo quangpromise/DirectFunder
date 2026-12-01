@@ -9,6 +9,7 @@ import {
   findRowIndexKeyByRow,
   getCrmSourceOptions,
   rebuildCpaReviewRowIndex,
+  findSheetRowsBySsn,
   ssnMatchKey,
 } from "@/lib/cpa-review-sheet-sync";
 import { getServiceAccountSheetsClient } from "@/lib/google-service-account";
@@ -274,7 +275,28 @@ export async function POST(request: NextRequest) {
     if (existing && existing.month !== month) existing = null;
     if (!existing && fullRowSsnKey) {
       const rows = await prisma.cpaReviewRecord.findMany({ where: { month } });
-      existing = rows.find((r) => ssnMatchKey((r.custom as Record<string, unknown>).ssn) === fullRowSsnKey) ?? null;
+      let candidates = rows.filter((r) => ssnMatchKey((r.custom as Record<string, unknown>).ssn) === fullRowSsnKey);
+      // Cùng SSN KHÔNG có nghĩa là cùng 1 dòng: khách có thể có thêm dòng cho năm khác. Hồ sơ
+      // đang gắn với dòng KHÁC mà dòng đó trên Sheet vẫn là khách này thì không được lấy (bug
+      // thật 2026-11: YEN T LE thêm dòng 338 làm mất dòng 149, tổng app 612 vs Sheet 613). Chỉ
+      // lấy hồ sơ chưa gắn dòng nào, hoặc dòng cũ không còn khách này (dòng bị di chuyển).
+      const isElsewhere = (id: string) => {
+        const row = sheetConfig.rowIndex[id];
+        return hasFullRowSheetRow && row !== undefined && row !== fullRowSheetRow;
+      };
+      if (candidates.some((r) => isElsewhere(r.id))) {
+        let stillThere: Set<number> | null = null;
+        try {
+          stillThere = await findSheetRowsBySsn(sheetConfig, fullRowSsnKey);
+        } catch (err) {
+          // Không đọc được Sheet: thà tạo thêm 1 hồ sơ (sửa được) còn hơn ghi đè mất dữ liệu.
+          console.error("[cpa-review-sheet webhook] không đọc được cột SSN:", err);
+        }
+        candidates = candidates.filter(
+          (r) => !isElsewhere(r.id) || (stillThere !== null && !stillThere.has(sheetConfig.rowIndex[r.id]))
+        );
+      }
+      existing = candidates[0] ?? null;
     }
 
     // Dòng Sheet chỉ có số 0 do công thức cột Tổng (Q/V/AA) và không có dữ liệu thật nào thì
