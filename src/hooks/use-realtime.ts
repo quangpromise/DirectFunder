@@ -107,6 +107,19 @@ export function useRealtime(userId: string | undefined): void {
       }, 500);
     }
 
+    // Pusher KHÔNG gửi lại tín hiệu đã bắn lúc trình duyệt mất kết nối (máy ngủ, rớt mạng, tab bị
+    // treo) — nối lại xong phải tải bù, nếu không bảng giữ số cũ tới khi F5 (2026-12-23: CPA
+    // Review tháng 12 hiện 629 trong khi DB và Sheet đều 684).
+    let missedSignals = false;
+    function onConnectionStateChange({ previous, current }: { previous: string; current: string }) {
+      if (previous === "connected") missedSignals = true;
+      if (current !== "connected" || !missedSignals) return;
+      missedSignals = false;
+      onCaseChanged();
+      onCpaReviewChanged();
+    }
+    pusher.connection.bind("state_change", onConnectionStateChange);
+
     const casesChannel = pusher.subscribe(CASES_CHANNEL);
     casesChannel.bind("case:changed", onCaseChanged);
 
@@ -144,6 +157,7 @@ export function useRealtime(userId: string | undefined): void {
       if (cpaReviewDebounceTimer) clearTimeout(cpaReviewDebounceTimer);
       if (rulesDebounceTimer) clearTimeout(rulesDebounceTimer);
       if (processorReportDebounceTimer) clearTimeout(processorReportDebounceTimer);
+      pusher.connection.unbind("state_change", onConnectionStateChange);
       casesChannel.unbind("case:changed", onCaseChanged);
       cpaReviewChannel.unbind("cpaReview:changed", onCpaReviewChanged);
       rulesChannel.unbind("rules:changed", onRulesChanged);
